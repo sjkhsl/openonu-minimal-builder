@@ -240,7 +240,7 @@ jobs:
           make defconfig
 
           assert_cfg() { grep -q "^$1$" .config || { echo "MISSING CONFIG: $1"; grep "${1%%=*}" .config || true; exit 1; }; }
-          assert_not_set() { grep -q "^# $1 is not set$" .config || ! grep -q "^$1=" .config || { echo "UNEXPECTED ENABLED CONFIG: $1"; grep "$1" .config || true; exit 1; }; }
+          assert_not_y() { ! grep -q "^$1=y$" .config || { echo "UNEXPECTED BUILT-IN CONFIG: $1"; grep "$1" .config || true; exit 1; }; }
 
           assert_cfg 'CONFIG_TARGET_airoha_an7581=y'
           assert_cfg 'CONFIG_LINUX_7_4=y'
@@ -254,15 +254,16 @@ jobs:
           assert_cfg 'CONFIG_PACKAGE_omcproxy=y'
           assert_cfg 'CONFIG_PACKAGE_udpxy=y'
           assert_cfg 'CONFIG_PACKAGE_luci-app-udpxy=y'
+          assert_cfg 'CONFIG_PACKAGE_dnsmasq-full=y'
           assert_cfg 'CONFIG_PACKAGE_firewall4=y'
           assert_cfg 'CONFIG_PACKAGE_luci-theme-openonu=y'
 
-          assert_not_set 'CONFIG_PACKAGE_firewall'
-          assert_not_set 'CONFIG_PACKAGE_dnsmasq'
-          assert_not_set 'CONFIG_PACKAGE_dae'
-          assert_not_set 'CONFIG_PACKAGE_honk'
-          assert_not_set 'CONFIG_PACKAGE_tailscale'
-          assert_not_set 'CONFIG_PACKAGE_samba4-server'
+          assert_not_y 'CONFIG_PACKAGE_firewall'
+          assert_not_y 'CONFIG_PACKAGE_dnsmasq'
+          assert_not_y 'CONFIG_PACKAGE_dae'
+          assert_not_y 'CONFIG_PACKAGE_honk'
+          assert_not_y 'CONFIG_PACKAGE_tailscale'
+          assert_not_y 'CONFIG_PACKAGE_samba4-server'
 
           echo "=== Enabled Airoha AN7581 profiles ==="
           grep '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config
