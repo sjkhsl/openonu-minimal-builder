@@ -1,0 +1,367 @@
+name: Build OpenONU Minimal Firmware (F7005MV3 / F7005TV3 / XG-040G-MD)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "选择要编译的目标平台"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - zte
+          - an7581
+      openonu_ref:
+        description: "上游 OpenONU 分支 / Tag / Commit SHA（默认 main）"
+        required: false
+        default: "main"
+        type: string
+      publish_release:
+        description: "编译完成后自动发布到 GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+  # 如需每周定时自动跟进上游编译，取消下面两行注释：
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+concurrency:
+  group: build-openonu-minimal-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-zte:
+    name: Build ZTE F7005MV3 & F7005TV3 (Minimal + IPTV)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'zte' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      upstream_sha: ${{ steps.clone.outputs.sha }}
+      upstream_short: ${{ steps.clone.outputs.short_sha }}
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout config repository
+        uses: actions/checkout@v6
+        with:
+          path: builder
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev \
+            python3-dev python3-setuptools python3-pyelftools swig rsync unzip \
+            wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config \
+            cpio bc kmod libgnutls28-dev uuid-dev device-tree-compiler u-boot-tools
+
+      - name: Clone upstream OpenONU/OpenONU
+        id: clone
+        env:
+          UPSTREAM_REF: ${{ inputs.openonu_ref || 'main' }}
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_REF" https://github.com/OpenONU/OpenONU.git openonu \
+            || (git clone --depth 1 https://github.com/OpenONU/OpenONU.git openonu && git -C openonu fetch --depth 1 origin "$UPSTREAM_REF" && git -C openonu checkout FETCH_HEAD)
+          SHA=$(git -C openonu rev-parse HEAD)
+          SHORT_SHA=$(git -C openonu rev-parse --short=8 HEAD)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Checked out OpenONU @ $SHA"
+
+      - name: Update, patch, and install feeds
+        working-directory: openonu
+        run: |
+          ./scripts/feeds update -a
+          python3 scripts/patch-feeds.py --strict || python3 scripts/patch-feeds.py
+          ./scripts/feeds update -i
+          ./scripts/feeds install -a
+
+      - name: Apply minimal ZTE F7005MV3 & F7005TV3 configuration
+        working-directory: openonu
+        run: |
+          cp ../builder/configs/zte-f7005.config .config
+          make defconfig
+
+          assert_cfg() { grep -q "^$1$" .config || { echo "MISSING CONFIG: $1"; grep "${1%%=*}" .config || true; exit 1; }; }
+          assert_not_set() { grep -q "^# $1 is not set$" .config || ! grep -q "^$1=" .config || { echo "UNEXPECTED ENABLED CONFIG: $1"; grep "$1" .config || true; exit 1; }; }
+
+          assert_cfg 'CONFIG_TARGET_zte_zx279133=y'
+          assert_cfg 'CONFIG_LINUX_7_4=y'
+          assert_cfg 'CONFIG_TARGET_MULTI_PROFILE=y'
+          assert_cfg 'CONFIG_TARGET_PER_DEVICE_ROOTFS=y'
+          assert_cfg 'CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005mv3=y'
+          assert_cfg 'CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005tv3=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-zte-npu=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-zte-fnoffload=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-zte-npu-pon=y'
+          assert_cfg 'CONFIG_PACKAGE_zte-core=y'
+          assert_cfg 'CONFIG_PACKAGE_zte-pon-tools=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-zte-pon=y'
+          assert_cfg 'CONFIG_PACKAGE_zte-iptv-omcproxy=y'
+          assert_cfg 'CONFIG_PACKAGE_zte-iptv-msd=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-zte-iptv=y'
+          assert_cfg 'CONFIG_PACKAGE_dnsmasq-full=y'
+          assert_cfg 'CONFIG_PACKAGE_firewall4=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-theme-openonu=y'
+
+          assert_not_set 'CONFIG_PACKAGE_firewall'
+          assert_not_set 'CONFIG_PACKAGE_dnsmasq'
+          assert_not_set 'CONFIG_PACKAGE_kmod-tun'
+          assert_not_set 'CONFIG_PACKAGE_dae'
+          assert_not_set 'CONFIG_PACKAGE_honk'
+          assert_not_set 'CONFIG_PACKAGE_tailscale'
+          assert_not_set 'CONFIG_PACKAGE_samba4-server'
+          assert_not_set 'CONFIG_PACKAGE_zte-audit'
+
+          echo "=== Enabled ZTE profiles ==="
+          grep '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config
+
+      - name: Download source packages
+        working-directory: openonu
+        run: |
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Compile ZTE F7005MV3 & F7005TV3 firmware
+        working-directory: openonu
+        run: |
+          env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
+          df -h
+
+      - name: Collect ZTE firmware images
+        working-directory: openonu
+        run: |
+          mkdir -p ../release_out
+          find "bin/targets/zte/zx279133" -maxdepth 1 -type f \
+            \( -name '*f7005*squashfs-sysupgrade.bin' -o -name '*f7005*initramfs.itb' \) \
+            -exec cp -v {} ../release_out/ \;
+          ls -lh ../release_out/
+          SYS_COUNT=$(ls -1 ../release_out/*-squashfs-sysupgrade.bin 2>/dev/null | wc -l)
+          INIT_COUNT=$(ls -1 ../release_out/*-initramfs.itb 2>/dev/null | wc -l)
+          echo "Built ZTE sysupgrade .bin: $SYS_COUNT (expected 2), initramfs .itb: $INIT_COUNT (expected 2)"
+          test "$SYS_COUNT" -eq 2
+          test "$INIT_COUNT" -eq 2
+
+      - name: Upload ZTE firmware artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: firmware-zte-f7005
+          path: release_out/*
+          retention-days: 14
+
+  build-an7581:
+    name: Build Nokia XG-040G-MD (Minimal + IPTV)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'an7581' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      upstream_sha: ${{ steps.clone.outputs.sha }}
+      upstream_short: ${{ steps.clone.outputs.short_sha }}
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout config repository
+        uses: actions/checkout@v6
+        with:
+          path: builder
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev \
+            python3-dev python3-setuptools python3-pyelftools swig rsync unzip \
+            wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config \
+            cpio bc kmod libgnutls28-dev uuid-dev
+
+      - name: Clone upstream OpenONU/OpenONU
+        id: clone
+        env:
+          UPSTREAM_REF: ${{ inputs.openonu_ref || 'main' }}
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_REF" https://github.com/OpenONU/OpenONU.git openonu \
+            || (git clone --depth 1 https://github.com/OpenONU/OpenONU.git openonu && git -C openonu fetch --depth 1 origin "$UPSTREAM_REF" && git -C openonu checkout FETCH_HEAD)
+          SHA=$(git -C openonu rev-parse HEAD)
+          SHORT_SHA=$(git -C openonu rev-parse --short=8 HEAD)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Checked out OpenONU @ $SHA"
+
+      - name: Update, patch, and install feeds
+        working-directory: openonu
+        run: |
+          ./scripts/feeds update -a
+          python3 scripts/patch-feeds.py --strict || python3 scripts/patch-feeds.py
+          ./scripts/feeds update -i
+          ./scripts/feeds install -a
+          if [ -f feeds/packages/lang/rust/Makefile ]; then
+            sed -i 's/download-ci-llvm=true/download-ci-llvm=if-unchanged/g' feeds/packages/lang/rust/Makefile
+          fi
+
+      - name: Apply minimal Nokia XG-040G-MD configuration
+        working-directory: openonu
+        run: |
+          # 与上游 build-firmware.yml 一致：跳过 AN7581 U-Boot ARTIFACTS，仅编译 UBI FIT .itb 固件
+          sed -i '/^[[:space:]]*ARTIFACT\//d; /^[[:space:]]*ARTIFACTS[[:space:]]*:=/d' \
+            "target/linux/airoha/image/an7581.mk"
+
+          cp ../builder/configs/an7581-xg040gmd.config .config
+          make defconfig
+          # 禁用 u-boot-* 和 TFA 包（保留 uboot-envtools）
+          sed -i -E 's/^(CONFIG_PACKAGE_(u-boot-|uboot-airoha|arm-trusted-firmware|trusted-firmware-a)[^=]*)=.*/# \1 is not set/' .config
+          make defconfig
+
+          assert_cfg() { grep -q "^$1$" .config || { echo "MISSING CONFIG: $1"; grep "${1%%=*}" .config || true; exit 1; }; }
+          assert_not_set() { grep -q "^# $1 is not set$" .config || ! grep -q "^$1=" .config || { echo "UNEXPECTED ENABLED CONFIG: $1"; grep "$1" .config || true; exit 1; }; }
+
+          assert_cfg 'CONFIG_TARGET_airoha_an7581=y'
+          assert_cfg 'CONFIG_LINUX_7_4=y'
+          assert_cfg 'CONFIG_TARGET_MULTI_PROFILE=y'
+          assert_cfg 'CONFIG_TARGET_PER_DEVICE_ROOTFS=y'
+          assert_cfg 'CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y'
+          assert_cfg 'CONFIG_RUST_TOOLCHAIN_PREBUILT=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-pon=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-airoha-npu=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-iptv=y'
+          assert_cfg 'CONFIG_PACKAGE_omcproxy=y'
+          assert_cfg 'CONFIG_PACKAGE_udpxy=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-app-udpxy=y'
+          assert_cfg 'CONFIG_PACKAGE_firewall4=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-theme-openonu=y'
+
+          assert_not_set 'CONFIG_PACKAGE_firewall'
+          assert_not_set 'CONFIG_PACKAGE_dnsmasq'
+          assert_not_set 'CONFIG_PACKAGE_dae'
+          assert_not_set 'CONFIG_PACKAGE_honk'
+          assert_not_set 'CONFIG_PACKAGE_tailscale'
+          assert_not_set 'CONFIG_PACKAGE_samba4-server'
+
+          echo "=== Enabled Airoha AN7581 profiles ==="
+          grep '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' .config
+
+      - name: Download source packages
+        working-directory: openonu
+        run: |
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Compile Nokia XG-040G-MD firmware
+        working-directory: openonu
+        run: |
+          env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
+          df -h
+
+      - name: Collect Nokia XG-040G-MD firmware images
+        working-directory: openonu
+        run: |
+          mkdir -p ../release_out
+          find "bin/targets/airoha/an7581" -maxdepth 1 -type f -name '*xg-040g-md-ubi*.itb' \
+            -exec cp -v {} ../release_out/ \;
+          ls -lh ../release_out/
+          test -n "$(ls -A ../release_out/*sysupgrade.itb 2>/dev/null)"
+          test -n "$(ls -A ../release_out/*recovery.itb 2>/dev/null)"
+
+      - name: Upload Nokia XG-040G-MD firmware artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: firmware-an7581-xg040gmd
+          path: release_out/*
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-zte, build-an7581]
+    if: >-
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.build-zte.result == 'success' || needs.build-an7581.result == 'success') &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built firmware artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: firmware-*
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release_assets
+        run: |
+          shopt -s nullglob
+          files=(*.bin *.itb)
+          test "${#files[@]}" -gt 0
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHA: ${{ needs.build-zte.outputs.upstream_sha || needs.build-an7581.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ needs.build-zte.outputs.upstream_short || needs.build-an7581.outputs.upstream_short }}
+          BUILD_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          TAG="v$(date -u +%Y%m%d)-r${{ github.run_number }}"
+          TITLE="OpenONU 精简版 (Linux 7.4) - $(date -u +%Y-%m-%d) [${BUILD_TARGET}]"
+          {
+            printf '%s\n' "### OpenONU 精简版固件构建说明（基础光猫 + IPTV）"
+            printf '\n'
+            printf '%s\n' "- **上游源码**: [OpenONU/OpenONU](https://github.com/OpenONU/OpenONU) @ \`${UPSTREAM_SHORT}\` (\`${UPSTREAM_SHA}\`)"
+            printf '%s\n' "- **内核版本**: Linux 7.4 Final"
+            printf '%s\n' "- **编译范围**: \`${BUILD_TARGET}\`"
+            printf '\n'
+          } > release_notes.md
+          cat << 'NOTES' >> release_notes.md
+          #### 包含机型与产物
+          | 机型 | 平台 | 编译 Profile | 产物说明 |
+          | :--- | :--- | :--- | :--- |
+          | **中兴 ZXHN F7005MV3** | ZTE ZX279133 | `zte_f7005mv3` | `*-squashfs-sysupgrade.bin`（刷写） + `*-initramfs.itb`（内存引导） |
+          | **中兴 ZXHN F7005TV3** | ZTE ZX279133 | `zte_f7005tv3` | `*-squashfs-sysupgrade.bin`（刷写） + `*-initramfs.itb`（内存引导） |
+          | **诺基亚贝尔 XG-040G-MD（未改机标准版）** | Airoha AN7581 | `nokia_xg-040g-md-ubi` | `*-squashfs-sysupgrade.itb`（刷写） + `*-initramfs-recovery.itb`（内存恢复） |
+
+          #### 功能精简说明
+          - **保留**：光猫原生 PON 协议栈、硬件流表卸载（ZTE NPU / Airoha L2B PPE）、FullCone NAT、LuCI 中文 Web 管理（HTTPS + OpenONU 主题）、完整 IPTV 功能：
+            - **F7005MV3 / F7005TV3**：原生 `luci-app-zte-iptv`（支持 L2 桥接、`zte-iptv-omcproxy` 组播代理、`zte-iptv-msd` 组播转单播）
+            - **XG-040G-MD**：原生 `luci-app-iptv`（L2 桥接） + `omcproxy`（组播代理） + `udpxy` / `luci-app-udpxy`（组播转单播）
+          - **移除**：DAE / Honk / Tailscale / WireGuard / Samba 4 / USB 存储 / SQM / 审计 / Wi-Fi / FTTR 等非基础插件。
+
+          > **安全提示**：原厂光猫首次刷机前，请务必先备份原机光模块校准与身份分区（中兴：`parameter tags`、`wlan`、`usercfg`；诺基亚：`factory`、`bosa`、`ri`），并核对 `SHA256SUMS.txt`，切勿跨机型刷写！
+          NOTES
+
+          gh release create "$TAG" release_assets/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "$TITLE" \
+            --notes-file release_notes.md
